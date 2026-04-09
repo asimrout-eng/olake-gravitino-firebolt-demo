@@ -169,97 +169,70 @@ Replace `s3a://` with `s3://` in the returned path when using it in Firebolt Cor
 
 ## Known Limitation: REST Catalog + MinIO on Firebolt Core
 
+Verified on 2026-04-09 against Firebolt Core Version 4.30.9 (image: `ghcr.io/firebolt-db/firebolt-core:preview-rc`).
+
 ### Summary
 
-Firebolt Core (preview-rc) cannot combine REST Iceberg catalogs with `default_s3_endpoint_override`. This prevents using Gravitino (or any REST catalog) with on-premise S3-compatible storage.
+Firebolt Core (preview-rc) cannot query Iceberg tables via a REST catalog when the data resides on S3-compatible storage (MinIO). Two independent bugs prevent it.
 
-### What Works
+### Test Matrix (verified live)
 
-| Approach | OAuth to Catalog | S3 to MinIO | Result |
-|---|---|---|---|
-| File-based catalog + `default_s3_endpoint_override` | N/A | Works | Data returned successfully |
-| REST catalog + OAuth (no `default_s3_endpoint_override`) | Works | Fails (routes to AWS S3) | 9-12s timeout |
-| REST catalog + OAuth + `default_s3_endpoint_override` | Blocked | Blocked | Instant rejection (0.02s) |
+| # | Config | Credentials | Behavior | Elapsed |
+|---|---|---|---|---|
+| 1 | File-based + `default_s3_endpoint_override` | AWS static keys | SUCCESS — data returned | 0.18s |
+| 2 | REST catalog, no `default_s3_endpoint_override` | OAuth | Firebolt contacts catalog, gets metadata + vended `s3.endpoint=http://minio:9000`, then ignores vended endpoint and tries AWS S3 | 9-12s timeout |
+| 3 | REST catalog + `default_s3_endpoint_override` | OAuth | Query hangs indefinitely OR instant rejection (inconsistent — see Bug 2 below) | hang / 0.02s |
+| 4 | REST catalog + `default_s3_endpoint_override` | AWS static keys | Same as #3 | hang / 0.02s |
+| 5 | REST catalog + `default_s3_endpoint_override` | None | Same as #3 | hang / 0.02s |
 
-### Detailed Behavior
+### Bug 1 — Firebolt ignores vended `s3.endpoint`
 
-**With `default_s3_endpoint_override` in config.json:**
+When `default_s3_endpoint_override` is NOT set:
 
-Any `READ_ICEBERG` query that targets a REST catalog URL (`http://...`) is immediately rejected:
+- Firebolt Core authenticates to the REST catalog via OAuth (confirmed: Gravitino logs show successful auth).
+- Gravitino returns table metadata with vended credentials including `s3.endpoint = http://minio:9000`, `s3.access-key-id`, `s3.secret-access-key`, and `s3.path-style-access`.
+- Firebolt Core ignores the vended `s3.endpoint` and attempts to read Parquet files from the default AWS S3 endpoint.
+- Result: `"Ensure that the provided credentials have the necessary permissions to access this resource."` after 9-12 seconds (AWS S3 connection timeout).
+
+### Bug 2 — `default_s3_endpoint_override` incompatible with REST catalogs
+
+When `default_s3_endpoint_override` IS set in `config.json`:
+
+Error Code 679 fires internally: `"Accessing S3-compatible object stores through custom endpoints only suports access key and secret as credentials. Other types of authentication are not supported."`
+
+The surface behavior is inconsistent across container restarts:
+
+- Sometimes the error is returned to the client instantly (0.02s) via the `{DynamicQueryHandler}` as a "user error".
+- Sometimes the error is trapped in the `{Fetcher}` layer as `"Internal error. Bug"` and never returned to the client — the query hangs indefinitely (verified: client waited 120+ seconds with no response).
+- In both cases, Gravitino and the OAuth server show zero incoming requests — Firebolt Core rejects the query before contacting the REST catalog.
+
+Evidence from `firebolt-core.err.log`:
 
 ```
-"Accessing S3-compatible object stores through custom endpoints only
- suports access key and secret as credentials. Other types of
- authentication are not supported."
+# Earlier session — error returned to client (instant):
+{DynamicQueryHandler} Error: Query failed with user error: Code: 679 ...
+
+# Later session — same error, but trapped internally (query hangs):
+{Fetcher} Error: FetchError: Internal error. Bug: Code: 679 ...
 ```
 
-This happens in ~0.02 seconds, before Firebolt even contacts the catalog. It applies regardless of which credentials are provided (OAuth, AWS, both, or none).
+### Root Cause Analysis
 
-**Without `default_s3_endpoint_override`:**
-
-Firebolt Core successfully authenticates to Gravitino via OAuth, retrieves table metadata and vended credentials (including `s3.endpoint = http://minio:9000`). However, Firebolt ignores the vended `s3.endpoint` and tries to reach the default AWS S3 endpoint, causing a ~9-12 second timeout.
-
-### Root Cause
-
-Firebolt Core does not honor the `s3.endpoint` field from REST catalog vended credentials, and its only alternative for custom S3 endpoints (`default_s3_endpoint_override`) blocks REST catalog queries entirely.
+1. Firebolt Core does not honor the `s3.endpoint` field from the Iceberg REST `loadTable` response `config` section (Bug 1).
+2. `default_s3_endpoint_override` applies a blanket rule that any query using a non-`s3://` catalog URL must use only static AWS access-key credentials, which is incompatible with OAuth-based REST catalog authentication (Bug 2).
+3. There is a secondary issue where Bug 2's error handling is inconsistent — sometimes the error is returned cleanly, sometimes it causes a hang (no response to client).
 
 ### Reproduction
 
-Start Firebolt Core with `default_s3_endpoint_override`:
+Start all services (`make up`), then run Firebolt Core on the same Docker network (`olake-demo-network`).
+
+**Reproduce Bug 1** — config.json without `default_s3_endpoint_override`:
 
 ```json
-{
-    "nodes": [{ "host": "localhost" }],
-    "default_s3_endpoint_override": "http://minio:9000"
-}
+{ "nodes": [{ "host": "localhost" }] }
 ```
 
-Then run any of these queries (all fail identically):
-
 ```sql
--- Test 1: OAuth credentials
-SELECT * FROM READ_ICEBERG(
-    URL => 'http://gravitino:9001/iceberg',
-    NAMESPACE => 'postgrestoicebergcdc_demo_public',
-    TABLE => 'customers',
-    OAUTH_CLIENT_ID => 'test',
-    OAUTH_CLIENT_SECRET => 'test',
-    OAUTH_SCOPE => 'test',
-    OAUTH_SERVER_URL => 'http://sample-auth-server:8177/oauth2/token'
-) LIMIT 1;
--- Result: Instant rejection (0.02s)
-
--- Test 2: AWS credentials only
-SELECT * FROM READ_ICEBERG(
-    URL => 'http://gravitino:9001/iceberg',
-    NAMESPACE => 'postgrestoicebergcdc_demo_public',
-    TABLE => 'customers',
-    AWS_ACCESS_KEY_ID => 'admin',
-    AWS_SECRET_ACCESS_KEY => 'password'
-) LIMIT 1;
--- Result: Instant rejection (0.02s)
-
--- Test 3: No credentials at all
-SELECT * FROM READ_ICEBERG(
-    URL => 'http://gravitino:9001/iceberg',
-    NAMESPACE => 'postgrestoicebergcdc_demo_public',
-    TABLE => 'customers'
-) LIMIT 1;
--- Result: Instant rejection (0.02s)
-
--- Test 4: File-based (WORKS - proving MinIO access is fine)
-SELECT * FROM READ_ICEBERG(
-    URL => 's3://warehouse/postgrestoicebergcdc_demo_public/customers/metadata/00001-fbcbf31f-079e-4775-ab66-e8f090acb4b2.metadata.json',
-    AWS_ACCESS_KEY_ID => 'admin',
-    AWS_SECRET_ACCESS_KEY => 'password'
-) LIMIT 10;
--- Result: SUCCESS - returns all customer rows
-```
-
-Now remove `default_s3_endpoint_override` and retry:
-
-```sql
--- Test 5: REST catalog + OAuth, no S3 override
 SELECT * FROM READ_ICEBERG(
     URL => 'http://gravitino:9001/iceberg',
     NAMESPACE => 'postgrestoicebergcdc_demo_public',
@@ -270,24 +243,77 @@ SELECT * FROM READ_ICEBERG(
     OAUTH_SERVER_URL => 'http://sample-auth-server:8177/oauth2/token'
 ) LIMIT 1;
 -- Result: "Ensure that the provided credentials have the necessary
---          permissions to access this resource." (9-12s timeout)
--- Firebolt authenticated to Gravitino OK, got vended s3.endpoint,
--- but ignored it and tried AWS S3 instead.
+--          permissions to access this resource." (~9s elapsed)
+```
+
+**Reproduce Bug 2** — config.json with `default_s3_endpoint_override`:
+
+```json
+{
+    "nodes": [{ "host": "localhost" }],
+    "default_s3_endpoint_override": "http://minio:9000"
+}
+```
+
+```sql
+-- All three variants fail identically:
+
+-- A) OAuth credentials
+SELECT * FROM READ_ICEBERG(
+    URL => 'http://gravitino:9001/iceberg',
+    NAMESPACE => 'postgrestoicebergcdc_demo_public',
+    TABLE => 'customers',
+    OAUTH_CLIENT_ID => 'test',
+    OAUTH_CLIENT_SECRET => 'test',
+    OAUTH_SCOPE => 'test',
+    OAUTH_SERVER_URL => 'http://sample-auth-server:8177/oauth2/token'
+) LIMIT 1;
+
+-- B) AWS static keys
+SELECT * FROM READ_ICEBERG(
+    URL => 'http://gravitino:9001/iceberg',
+    NAMESPACE => 'postgrestoicebergcdc_demo_public',
+    TABLE => 'customers',
+    AWS_ACCESS_KEY_ID => 'admin',
+    AWS_SECRET_ACCESS_KEY => 'password'
+) LIMIT 1;
+
+-- C) No credentials
+SELECT * FROM READ_ICEBERG(
+    URL => 'http://gravitino:9001/iceberg',
+    NAMESPACE => 'postgrestoicebergcdc_demo_public',
+    TABLE => 'customers'
+) LIMIT 1;
+
+-- Result: Instant rejection (Code 679) or indefinite hang (inconsistent)
+```
+
+**Control test** — Proving MinIO data access works (file-based):
+
+```sql
+SELECT * FROM READ_ICEBERG(
+    URL => 's3://warehouse/postgrestoicebergcdc_demo_public/customers/metadata/00001-fbcbf31f-079e-4775-ab66-e8f090acb4b2.metadata.json',
+    AWS_ACCESS_KEY_ID => 'admin',
+    AWS_SECRET_ACCESS_KEY => 'password'
+) LIMIT 10;
+-- Result: SUCCESS (0.18s) — returns all customer rows
 ```
 
 ### Proposed Fix (Feature Request)
 
-Any of these would resolve the issue:
+Any of these would resolve the end-to-end scenario:
 
-**Option A (preferred):** Honor the `s3.endpoint` field from REST catalog vended credentials (the `config` section of the Iceberg REST loadTable response). When the catalog vends `s3.endpoint = http://minio:9000`, use it for S3 data file access.
+**Option A (preferred):** Honor the `s3.endpoint` field from REST catalog vended credentials. When the Iceberg REST `loadTable` response vends `s3.endpoint = http://minio:9000`, use it for data file access instead of the default AWS S3 endpoint.
 
-**Option B:** Allow `default_s3_endpoint_override` to coexist with REST catalogs. The S3 endpoint (for data files) and catalog auth type (OAuth) are independent concerns.
+**Option B:** Allow `default_s3_endpoint_override` to coexist with REST catalogs. The S3 endpoint override (for data file reads) and catalog authentication type (OAuth vs AWS keys) are independent concerns — there is no technical reason they should conflict.
 
-**Option C:** Add an `S3_ENDPOINT` parameter to `READ_ICEBERG` / `CREATE LOCATION` for explicit S3 endpoint configuration.
+**Option C:** Add an explicit `S3_ENDPOINT` parameter to `READ_ICEBERG` / `CREATE LOCATION` so users can specify the S3-compatible endpoint independent of catalog auth.
+
+**Bug fix (secondary):** The inconsistent error handling in Bug 2 should be fixed regardless — Code 679 should always be returned to the client as a user error, not silently swallowed as an internal bug causing the query to hang.
 
 ### Business Impact
 
-On-premise customers with S3-compatible storage (MinIO, Cloudflare R2) cannot use any Iceberg REST catalog (Apache Gravitino, Apache Polaris, Tabular, Snowflake Open Catalog, Nessie). This blocks: CDC → Iceberg on MinIO → REST Catalog → Firebolt Core.
+On-premise customers using S3-compatible storage (MinIO, Cloudflare R2, Ceph, etc.) cannot use any Iceberg REST catalog with Firebolt Core. This blocks the architecture: CDC → Iceberg on MinIO → REST Catalog (Gravitino / Polaris / Nessie / Tabular) → Firebolt Core.
 
 ---
 
