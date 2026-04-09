@@ -416,9 +416,30 @@ services:
       - olake-network
 
   # =============================================
-  # 11. GRAVITINO: Iceberg REST Catalog Server
+  # 11. SAMPLE AUTH SERVER: OAuth2 token endpoint
+  #     Pre-configured: clientId=test, clientSecret=test, scope=test
+  #     Gravitino validates JWTs via JWKS from this server.
+  # =============================================
+  sample-auth-server:
+    image: datastrato/sample-authorization-server:0.3.0
+    container_name: sample-auth-server
+    hostname: sample-auth-server
+    restart: unless-stopped
+    ports:
+      - "8177:8177"
+    networks:
+      - olake-network
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8177/oauth2/jwks || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  # =============================================
+  # 12. GRAVITINO: Iceberg REST Catalog Server
   #     Proxies the same JDBC catalog that OLake writes to.
-  #     Firebolt Core connects here via CREATE LOCATION.
+  #     Firebolt Core authenticates via OAuth2 and reads Iceberg tables.
   # =============================================
   gravitino:
     build: ./gravitino
@@ -437,9 +458,8 @@ services:
         condition: service_healthy
       minio:
         condition: service_healthy
-    volumes:
-      - ./gravitino/gravitino.conf:/opt/gravitino/conf/gravitino.conf
-      - ./gravitino/gravitino-iceberg-rest-server.conf:/opt/gravitino/conf/gravitino-iceberg-rest-server.conf
+      sample-auth-server:
+        condition: service_healthy
     networks:
       - olake-network
     healthcheck:
